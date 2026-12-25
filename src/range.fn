@@ -1,0 +1,211 @@
+package semver
+
+import std.collections
+import std.text
+
+// The versions a requirement accepts, written as npm writes ranges:
+// `^1.2.3`, `~1.2`, `>=1.2.0 <2.0.0`, `1.x`, `1.2 - 1.4` and
+// `^1.0.0 || ^2.0.0`.
+struct Range {
+    sets own collections.Queue<own collections.Queue<bound>>
+    source String
+
+    // Returns the range as it was given.
+    fn Text(self) String {
+        text.Copy(self.source)
+    }
+
+    // Reports whether the range accepts a version. A pre-release is accepted
+    // only where a bound names a pre-release of the same three numbers.
+    fn Accepts(&self, version Version) bool {
+        var found = false
+        var left = self.sets.Len()
+        while left > 0 {
+            left -= 1
+            match self.sets.Dequeue() {
+                None: {}
+                Some(set): {
+                    var held = set
+                    if allHold(&held, version) {
+                        found = true
+                    }
+                    self.sets.Enqueue($held)
+                }
+            }
+        }
+        found
+    }
+}
+
+fn allHold(&set collections.Queue<bound>, version Version) bool {
+    var holds = true
+    var admitted = !version.IsPre()
+    var left = set.Len()
+    while left > 0 {
+        left -= 1
+        match set.Dequeue() {
+            None: {}
+            Some(one): {
+                if !one.holds(version) {
+                    holds = false
+                }
+                if one.admits(version) {
+                    admitted = true
+                }
+                set.Enqueue($one)
+            }
+        }
+    }
+    holds && admitted
+}
+
+fn isBlank(code u64) bool {
+    code == 32 || (code >= 9 && code <= 13)
+}
+
+fn skipBlank(value String, from u64) u64 {
+    var index = from
+    while isBlank(byteAt(value, index)) {
+        index += 1
+    }
+    index
+}
+
+fn wordEnd(value String, from u64) u64 {
+    const size = text.ByteLen(value)
+    var index = from
+    while index < size && !isBlank(byteAt(value, index)) {
+        index += 1
+    }
+    index
+}
+
+// Counts the bytes of the operator a comparator starts with.
+fn operatorWidth(value String, at u64) u64 {
+    const code = byteAt(value, at)
+    if code == 94 || code == 61 return 1
+    const second = byteAt(value, at + 1)
+    if code == 126 return 2 if second == 62 else 1
+    if code != 60 && code != 62 return 0
+    2 if second == 61 else 1
+}
+
+fn addComparator(
+    &set collections.Queue<bound>,
+    how String,
+    from partial
+) void {
+    if how == "^" {
+        addCaret(&set, from)
+        return
+    }
+    if how == "~" || how == "~>" {
+        addTilde(&set, from)
+        return
+    }
+    if how == "<" {
+        addCompared(&set, .Less, from)
+        return
+    }
+    if how == "<=" {
+        addCompared(&set, .AtMost, from)
+        return
+    }
+    if how == ">" {
+        addCompared(&set, .Greater, from)
+        return
+    }
+    if how == ">=" {
+        addCompared(&set, .AtLeast, from)
+        return
+    }
+    addCompared(&set, .Equal, from)
+}
+
+// Reads `low - high`. Nothing is returned when the text is not written so.
+fn parseHyphen(
+    value String
+) Result<Option<own collections.Queue<bound>>, String> {
+    const found = text.Find(value, " - ")
+    const at = found else {
+        return .Ok(.None)
+    }
+    const lowStart = skipBlank(value, 0)
+    const low = parsePartial(
+        slice(value, lowStart, wordEnd(value, lowStart))
+    ) else reason {
+        return .Err(reason)
+    }
+    const highStart = skipBlank(value, at + 3)
+    const highEnd = wordEnd(value, highStart)
+    const high = parsePartial(slice(value, highStart, highEnd)) else reason {
+        return .Err(reason)
+    }
+    const clean = highStart < highEnd &&
+        skipBlank(value, wordEnd(value, lowStart)) == at + 1 &&
+        skipBlank(value, highEnd) == text.ByteLen(value)
+    if !clean {
+        return .Err("\"" + value + "\" is not a range")
+    }
+    var set = collections.NewQueue<bound>()
+    add(&set, .AtLeast, low.version.Copy())
+    if high.known > 0 {
+        addCompared(&set, .AtMost, high)
+    }
+    .Ok(.Some(set))
+}
+
+fn parseSet(value String) Result<own collections.Queue<bound>, String> {
+    const hyphen = parseHyphen(value) else reason {
+        return .Err(reason)
+    }
+    match hyphen {
+        Some(set): {
+            return .Ok(set)
+        }
+        None: {}
+    }
+    var set = collections.NewQueue<bound>()
+    const size = text.ByteLen(value)
+    var at = skipBlank(value, 0)
+    while at < size {
+        const start = at + operatorWidth(value, at)
+        const how = slice(value, at, start)
+        const first = skipBlank(value, start)
+        const end = wordEnd(value, first)
+        if first == end return .Err("\"" + how + "\" has no version")
+        const from = parsePartial(slice(value, first, end)) else reason {
+            return .Err(reason)
+        }
+        addComparator(&set, how, from)
+        at = skipBlank(value, end)
+    }
+    if set.Len() == 0 {
+        add(&set, .AtLeast, New(0, 0, 0))
+    }
+    .Ok(set)
+}
+
+// Reads a range. An empty one accepts every release.
+fn ParseRange(value String) Result<own Range, String> {
+    var sets = collections.NewQueue<own collections.Queue<bound>>()
+    var rest = text.Copy(value)
+    var more = true
+    while more {
+        var part = text.Copy(rest)
+        match text.Find(rest, "||") {
+            None: {
+                more = false
+            }
+            Some(at): {
+                part = slice(rest, 0, at)
+                rest = slice(rest, at + 2, text.ByteLen(rest))
+            }
+        }
+        const set = parseSet(part) else reason {
+            return .Err(reason)
+        }
+        sets.Enqueue($set)
+    }
+    .Ok(own Range { sets = sets source = text.Copy(value) })
+}

@@ -1,0 +1,176 @@
+package semver
+
+import std.collections
+import std.text
+
+enum operator {
+    Less
+    AtMost
+    Greater
+    AtLeast
+    Equal
+}
+
+struct bound {
+    how operator
+    limit Version
+
+    fn holds(self, version Version) bool {
+        const order = version.Compare(self.limit)
+        match self.how {
+            Less: order < 0
+            AtMost: order <= 0
+            Greater: order > 0
+            AtLeast: order >= 0
+            Equal: order == 0
+        }
+    }
+
+    // Reports whether the bound names a pre-release of the same three
+    // numbers, which is what lets a pre-release in.
+    fn admits(self, version Version) bool {
+        self.limit.IsPre() && self.limit.compareNumbers(version) == 0
+    }
+}
+
+// A version whose last numbers may be missing.
+struct partial {
+    known i32
+    version Version
+}
+
+fn isWildcard(value String) bool {
+    value == "" || value == "x" || value == "X" || value == "*"
+}
+
+fn parsePartial(value String) Result<partial, String> {
+    var rest = text.Copy(value)
+    if byteAt(rest, 0) == 118 {
+        rest = slice(rest, 1, text.ByteLen(rest))
+    }
+    match Parse(rest) {
+        Ok(version): {
+            return .Ok(partial { known = 3 version = version })
+        }
+        Err(reason): {}
+    }
+    const parts = cut(rest) else reason {
+        return .Err(reason)
+    }
+    var numbers [3]u64 = [0, 0, 0]
+    var known = 0
+    var open = true
+    var count usize = 0
+    var start u64 = 0
+    const size = text.ByteLen(parts.core)
+    while start <= size {
+        const end = next(parts.core, 46, start)
+        const part = slice(parts.core, start, end)
+        start = end + 1
+        if count == 3 {
+            return .Err("\"" + value + "\" has too many numbers")
+        }
+        count += 1
+        if isWildcard(part) {
+            open = false
+            continue
+        }
+        const number = numberOf(part) else reason {
+            return .Err(reason)
+        }
+        if open {
+            numbers[count - 1] = number
+            known = known + 1
+        }
+    }
+    .Ok(partial {
+        known = known
+        version = New(numbers[0], numbers[1], numbers[2])
+    })
+}
+
+// Returns the first version past everything a partial one covers.
+fn past(from partial) Version {
+    if from.known <= 1 return New(from.version.Major + 1, 0, 0)
+    New(from.version.Major, from.version.Minor + 1, 0)
+}
+
+// Returns the point just before every pre-release of a release.
+fn before(release Version) Version {
+    Version {
+        Major = release.Major
+        Minor = release.Minor
+        Patch = release.Patch
+        Pre = "0"
+        Build = ""
+    }
+}
+
+fn add(
+    &set collections.Queue<bound>,
+    how operator,
+    $limit Version
+) void {
+    set.Enqueue(bound { how = how limit = limit })
+}
+
+fn addCaret(&set collections.Queue<bound>, from partial) void {
+    const low = from.version.Copy()
+    add(&set, .AtLeast, low.Copy())
+    if from.known == 0 return
+    if low.Major > 0 || from.known == 1 {
+        add(&set, .Less, before(New(low.Major + 1, 0, 0)))
+        return
+    }
+    if low.Minor > 0 || from.known == 2 {
+        add(&set, .Less, before(New(0, low.Minor + 1, 0)))
+        return
+    }
+    add(&set, .Less, before(New(0, 0, low.Patch + 1)))
+}
+
+fn addTilde(&set collections.Queue<bound>, from partial) void {
+    add(&set, .AtLeast, from.version.Copy())
+    if from.known > 0 {
+        add(&set, .Less, before(past(from)))
+    }
+}
+
+fn addPlain(&set collections.Queue<bound>, from partial) void {
+    if from.known == 3 {
+        add(&set, .Equal, from.version.Copy())
+        return
+    }
+    addTilde(&set, from)
+}
+
+fn addCompared(
+    &set collections.Queue<bound>,
+    how operator,
+    from partial
+) void {
+    if from.known == 3 {
+        add(&set, how, from.version.Copy())
+        return
+    }
+    const everything = from.known == 0
+    match how {
+        Greater: {
+            if everything {
+                add(&set, .Less, before(New(0, 0, 0)))
+                return
+            }
+            add(&set, .AtLeast, past(from))
+        }
+        AtMost: {
+            if everything {
+                add(&set, .AtLeast, New(0, 0, 0))
+                return
+            }
+            add(&set, .Less, before(past(from)))
+        }
+        Less: add(&set, .Less, before(from.version))
+        AtLeast: add(&set, .AtLeast, from.version.Copy())
+        Equal: addPlain(&set, from)
+    }
+}

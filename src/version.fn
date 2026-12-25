@@ -1,0 +1,203 @@
+package semver
+
+import std.format
+import std.text
+
+// A version as Semantic Versioning 2.0.0 defines it.
+struct Version {
+    // Holds the number that grows with incompatible changes.
+    Major u64
+    // Holds the number that grows with compatible additions.
+    Minor u64
+    // Holds the number that grows with compatible fixes.
+    Patch u64
+    // Holds the identifiers after the hyphen, empty for a release.
+    Pre String
+    // Holds the identifiers after the plus sign.
+    Build String
+
+    // Returns the version as it is written.
+    fn Text(self) String {
+        var out = format.U64(self.Major) + "." + format.U64(self.Minor) +
+            "." + format.U64(self.Patch)
+        if self.Pre != "" {
+            out += "-" + self.Pre
+        }
+        if self.Build != "" {
+            out += "+" + self.Build
+        }
+        out
+    }
+
+    // Returns a copy of the version.
+    fn Copy(self) Version {
+        Version {
+            Major = self.Major
+            Minor = self.Minor
+            Patch = self.Patch
+            Pre = text.Copy(self.Pre)
+            Build = text.Copy(self.Build)
+        }
+    }
+
+    // Orders two versions by precedence: -1, 0 or 1. Build metadata does
+    // not count.
+    fn Compare(self, other Version) i32 {
+        const numbers = self.compareNumbers(other)
+        if numbers != 0 return numbers
+        comparePre(self.Pre, other.Pre)
+    }
+
+    fn compareNumbers(self, other Version) i32 {
+        const major = orderOf(self.Major, other.Major)
+        if major != 0 return major
+        const minor = orderOf(self.Minor, other.Minor)
+        if minor != 0 return minor
+        orderOf(self.Patch, other.Patch)
+    }
+
+    // Reports whether the version is a pre-release.
+    fn IsPre(self) bool {
+        self.Pre != ""
+    }
+
+    // Returns the next release with incompatible changes. The release after
+    // a pre-release of a major version is that major version.
+    fn NextMajor(self) Version {
+        if self.IsPre() && self.Minor == 0 && self.Patch == 0 {
+            return New(self.Major, 0, 0)
+        }
+        New(self.Major + 1, 0, 0)
+    }
+
+    // Returns the next release with compatible additions.
+    fn NextMinor(self) Version {
+        if self.IsPre() && self.Patch == 0 {
+            return New(self.Major, self.Minor, 0)
+        }
+        New(self.Major, self.Minor + 1, 0)
+    }
+
+    // Returns the next release with compatible fixes.
+    fn NextPatch(self) Version {
+        if self.IsPre() return New(self.Major, self.Minor, self.Patch)
+        New(self.Major, self.Minor, self.Patch + 1)
+    }
+}
+
+// Makes the version of a release.
+fn New(major u64, minor u64, patch u64) Version {
+    Version { Major = major Minor = minor Patch = patch Pre = "" Build = "" }
+}
+
+struct tail {
+    core String
+    pre String
+    build String
+}
+
+// Cuts a version into its numbers and the identifiers after them.
+fn cut(value String) Result<tail, String> {
+    const size = text.ByteLen(value)
+    const plus = next(value, 43, 0)
+    const hyphen = next(slice(value, 0, plus), 45, 0)
+    var pre = ""
+    var build = ""
+    if hyphen < plus {
+        pre = slice(value, hyphen + 1, plus)
+        checkIdentifiers(pre, true) else reason {
+            return .Err(reason)
+        }
+    }
+    if plus < size {
+        build = slice(value, plus + 1, size)
+        checkIdentifiers(build, false) else reason {
+            return .Err(reason)
+        }
+    }
+    .Ok(tail { core = slice(value, 0, hyphen) pre = pre build = build })
+}
+
+// Reads a version. The error says which part is wrong.
+fn Parse(value String) Result<Version, String> {
+    const parts = cut(value) else reason {
+        return .Err(reason)
+    }
+    const tail { core pre build } = parts
+    const size = text.ByteLen(core)
+    const first = next(core, 46, 0)
+    const second = next(core, 46, first + 1)
+    if first >= size || second >= size {
+        return .Err("a version needs three numbers")
+    }
+    const major = numberOf(slice(core, 0, first)) else reason {
+        return .Err(reason)
+    }
+    const minor = numberOf(slice(core, first + 1, second)) else reason {
+        return .Err(reason)
+    }
+    const patch = numberOf(slice(core, second + 1, size)) else reason {
+        return .Err(reason)
+    }
+    .Ok(Version {
+        Major = major
+        Minor = minor
+        Patch = patch
+        Pre = pre
+        Build = build
+    })
+}
+
+fn checkIdentifiers(value String, strict bool) Result<void, String> {
+    const size = text.ByteLen(value)
+    var start u64 = 0
+    while start <= size {
+        const end = next(value, 46, start)
+        const part = slice(value, start, end)
+        if !isIdentifier(part) {
+            return .Err("\"" + part + "\" is not an identifier")
+        }
+        if strict && isNumeric(part) && hasLeadingZero(part) {
+            return .Err("\"" + part + "\" has a leading zero")
+        }
+        start = end + 1
+    }
+    .Ok
+}
+
+fn comparePre(left String, right String) i32 {
+    if left == right return 0
+    if left == "" return 1
+    if right == "" return -1
+    const leftSize = text.ByteLen(left)
+    const rightSize = text.ByteLen(right)
+    var leftAt u64 = 0
+    var rightAt u64 = 0
+    while leftAt <= leftSize && rightAt <= rightSize {
+        const leftEnd = next(left, 46, leftAt)
+        const rightEnd = next(right, 46, rightAt)
+        const order = compareIdentifier(
+            slice(left, leftAt, leftEnd),
+            slice(right, rightAt, rightEnd)
+        )
+        if order != 0 return order
+        leftAt = leftEnd + 1
+        rightAt = rightEnd + 1
+    }
+    if leftAt <= leftSize return 1
+    if rightAt <= rightSize return -1
+    0
+}
+
+// Numeric identifiers have no leading zeros, so the longer one is larger.
+fn compareIdentifier(left String, right String) i32 {
+    const leftNumeric = isNumeric(left)
+    const rightNumeric = isNumeric(right)
+    if leftNumeric && !rightNumeric return -1
+    if !leftNumeric && rightNumeric return 1
+    if leftNumeric {
+        const order = orderOf(text.ByteLen(left), text.ByteLen(right))
+        if order != 0 return order
+    }
+    text.Compare(left, right)
+}

@@ -1,0 +1,98 @@
+package semver
+
+import std.parse
+import std.text
+
+@total
+fn isDigit(code u64) bool
+ensures result == (code >= 48 && code <= 57)
+{
+    if code < 48 || code > 57 return false
+    true
+}
+
+@total
+fn isLetter(code u64) bool
+ensures !result || (code >= 65 && code <= 122)
+ensures result || code < 97 || code > 122
+{
+    if code >= 65 && code <= 90 return true
+    if code >= 97 && code <= 122 return true
+    false
+}
+
+// Orders two numbers: -1, 0 or 1.
+@total
+fn orderOf(left u64, right u64) i32
+ensures(result == -1) == (left < right)
+ensures(result == 0) == (left == right)
+ensures(result == 1) == (left > right)
+{
+    if left < right return -1
+    if left > right return 1
+    0
+}
+
+fn byteAt(value String, index u64) u64 {
+    const code = text.ByteAt(value, index) else {
+        return 0
+    }
+    code
+}
+
+fn slice(value String, start u64, end u64) String {
+    const part = text.Slice(value, start, end) else {
+        return ""
+    }
+    part
+}
+
+fn isNumeric(value String) bool {
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        if !isDigit(byteAt(value, index)) return false
+        index += 1
+    }
+    size > 0
+}
+
+fn isIdentifier(value String) bool {
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const code = byteAt(value, index)
+        if !isDigit(code) && !isLetter(code) && code != 45 return false
+        index += 1
+    }
+    size > 0
+}
+
+fn hasLeadingZero(value String) bool {
+    text.ByteLen(value) > 1 && byteAt(value, 0) == 48
+}
+
+fn numberOf(value String) Result<u64, String> {
+    if !isNumeric(value) {
+        return .Err("\"" + value + "\" is not a number")
+    }
+    if hasLeadingZero(value) {
+        return .Err("\"" + value + "\" has a leading zero")
+    }
+    const number = parse.U64(value) else {
+        return .Err("\"" + value + "\" is too large")
+    }
+    .Ok(number)
+}
+
+// Returns where a byte first appears at or after a position, or the length
+// of the text.
+fn next(value String, code u64, from u64) u64 {
+    const size = text.ByteLen(value)
+    var index = from
+    while index < size {
+        if byteAt(value, index) == code return index
+        index += 1
+    }
+    size
+}
